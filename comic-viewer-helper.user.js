@@ -3,7 +3,7 @@
 // @name:ja         マガジン・コミック・ビューア・ヘルパー
 // @author          kuchida1981
 // @namespace       https://github.com/kuchida1981/comic-viewer-helper
-// @version         1.6.0-unstable.8d693ec
+// @version         1.6.0-unstable.3f0fe53
 // @description     A Tampermonkey script for specific comic sites that fits images to the viewport and enables precise image-by-image scrolling.
 // @description:ja  特定の漫画サイトで画像をビューポートに合わせ、画像単位のスクロールを可能にするユーザースクリプトです。
 // @license         ISC
@@ -392,9 +392,17 @@
     if (!ctx.isWorkUrl(latest.href)) return null;
     return latest.href;
   }
+  const TAG_GRAPH_NODE_LIMIT_MIN = 10;
+  const TAG_GRAPH_NODE_LIMIT_MAX = 100;
+  const TAG_GRAPH_NODE_LIMIT_STEP = 10;
   const TAG_GRAPH_NODE_LIMIT = 50;
   const TAG_GRAPH_MIN_CO_OCCURRENCE = 2;
   const TAG_GRAPH_LINKS_PER_NODE = 3;
+  function normalizeTagGraphNodeLimit(value) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return TAG_GRAPH_NODE_LIMIT;
+    const clamped = Math.max(TAG_GRAPH_NODE_LIMIT_MIN, Math.min(TAG_GRAPH_NODE_LIMIT_MAX, value));
+    return Math.round(clamped / TAG_GRAPH_NODE_LIMIT_STEP) * TAG_GRAPH_NODE_LIMIT_STEP;
+  }
   function uniqueTags(tags) {
     return Array.from(new Map(tags.map((tag) => [tag.text, tag])).values());
   }
@@ -446,6 +454,7 @@
   const GRAPH_ISOLATED_GRAVITY_FACTOR = 3;
   const GRAPH_DAMPING = 0.8;
   const GRAPH_MAX_SPEED = 20;
+  const GRAPH_NEIGHBOR_OFFSET = 12;
   const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
   function createGraphBody(id, index, radius) {
     const distance = 30 * Math.sqrt(index + 0.5);
@@ -460,18 +469,41 @@
       fixed: false
     };
   }
+  function placeGraphBody(id, index, radius, previous, links) {
+    const neighbors = [];
+    for (const link of links) {
+      const neighborId = link.source === id ? link.target : link.target === id ? link.source : null;
+      if (neighborId !== null) {
+        const neighbor = previous.get(neighborId);
+        if (neighbor) neighbors.push(neighbor);
+      }
+    }
+    if (neighbors.length === 0) return createGraphBody(id, index, radius);
+    const avgX = neighbors.reduce((sum, n) => sum + n.x, 0) / neighbors.length;
+    const avgY = neighbors.reduce((sum, n) => sum + n.y, 0) / neighbors.length;
+    const angle = index * GOLDEN_ANGLE;
+    return {
+      id,
+      x: avgX + GRAPH_NEIGHBOR_OFFSET * Math.cos(angle),
+      y: avgY + GRAPH_NEIGHBOR_OFFSET * Math.sin(angle),
+      vx: 0,
+      vy: 0,
+      radius,
+      fixed: false
+    };
+  }
   function applyForce(a, b, fx, fy) {
     a.vx += fx;
     a.vy += fy;
     b.vx -= fx;
     b.vy -= fy;
   }
-  function applyRepulsion(a, b, alpha) {
+  function applyRepulsion(a, b, alpha, repulsionScale) {
     const dx = b.x - a.x || (a.y === b.y ? 1 : 0);
     const dy = b.y - a.y;
     const distance = Math.max(1, Math.hypot(dx, dy));
     const overlap = Math.max(0, a.radius + b.radius + GRAPH_COLLISION_PADDING - distance);
-    const force = (GRAPH_REPULSION / distance + overlap * GRAPH_COLLISION_STRENGTH) * alpha;
+    const force = (GRAPH_REPULSION * repulsionScale / distance + overlap * GRAPH_COLLISION_STRENGTH) * alpha;
     applyForce(a, b, -(dx / distance) * force, -(dy / distance) * force);
   }
   function applySpring(a, b, stiffness, alpha) {
@@ -495,8 +527,9 @@
   }
   function stepTagGraph(bodies, links, alpha) {
     const next = bodies.map((body) => ({ ...body }));
+    const repulsionScale = next.length > TAG_GRAPH_NODE_LIMIT ? TAG_GRAPH_NODE_LIMIT / next.length : 1;
     next.forEach((a, i) => {
-      for (const b of next.slice(i + 1)) applyRepulsion(a, b, alpha);
+      for (const b of next.slice(i + 1)) applyRepulsion(a, b, alpha, repulsionScale);
     });
     const byId = new Map(next.map((body) => [body.id, body]));
     const degrees = /* @__PURE__ */ new Map();
@@ -511,6 +544,20 @@
     }
     for (const body of next) moveBody(body, degrees.has(body.id) ? alpha : alpha * GRAPH_ISOLATED_GRAVITY_FACTOR);
     return { bodies: next, alpha: alpha * GRAPH_ALPHA_DECAY };
+  }
+  function getVisibleViewBox(rect, viewBox) {
+    const scale = Math.min(rect.width / viewBox.width, rect.height / viewBox.height);
+    if (!scale) return viewBox;
+    return { width: rect.width / scale, height: rect.height / scale };
+  }
+  const GRAPH_LABEL_HALF_WIDTH = 30;
+  const GRAPH_LABEL_HEIGHT = 16;
+  function fitGraphScale(bodies, viewBox) {
+    return bodies.reduce((scale, { x, y, radius }) => Math.min(
+      scale,
+      viewBox.width / 2 / (Math.abs(x) + Math.max(radius, GRAPH_LABEL_HALF_WIDTH)),
+      viewBox.height / 2 / (Math.abs(y) + radius + GRAPH_LABEL_HEIGHT)
+    ), 1);
   }
   const GRAPH_MIN_SCALE = 0.3;
   const GRAPH_MAX_SCALE = 4;
@@ -544,7 +591,8 @@
     LUCKY_HISTORY: "comic-viewer-helper-lucky-history",
     PINNED_TAGS: "comic-viewer-helper-pinned-tags",
     SYNC_CONFIG: "comic-viewer-helper-sync-config",
-    REDIRECT_ENABLED: "comic-viewer-helper-redirect-enabled"
+    REDIRECT_ENABLED: "comic-viewer-helper-redirect-enabled",
+    TAG_GRAPH_NODE_LIMIT: "comic-viewer-helper-tag-graph-node-limit"
   };
   const MAX_SEARCH_HISTORY = 3;
   class Store {
@@ -713,6 +761,14 @@
       const { pinnedTags } = this.state;
       const newPinnedTags = pinnedTags.includes(tagText) ? pinnedTags.filter((t2) => t2 !== tagText) : [...pinnedTags, tagText];
       this.setState({ pinnedTags: newPinnedTags });
+    };
+    getTagGraphNodeLimit = () => {
+      const saved = GM_getValue(STORAGE_KEYS.TAG_GRAPH_NODE_LIMIT);
+      const parsed = typeof saved === "number" ? saved : typeof saved === "string" && saved.trim() !== "" ? Number(saved) : NaN;
+      return normalizeTagGraphNodeLimit(parsed);
+    };
+    setTagGraphNodeLimit = (limit) => {
+      GM_setValue(STORAGE_KEYS.TAG_GRAPH_NODE_LIMIT, String(normalizeTagGraphNodeLimit(limit)));
     };
     _loadSearchHistory = () => {
       try {
@@ -2238,6 +2294,26 @@
   .comic-helper-tag-cloud-item--level-4 { font-size: 30px; font-weight: bold; }
   .comic-helper-tag-cloud-item--level-5 { font-size: 44px; font-weight: bold; }
 
+  .comic-helper-tag-graph-limit {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 12px;
+    color: ${COLORS.text.muted};
+  }
+  .comic-helper-tag-graph-limit-slider {
+    width: 140px;
+    accent-color: ${COLORS.border.accent};
+    cursor: pointer;
+  }
+  .comic-helper-tag-graph-limit-value {
+    min-width: 24px;
+    text-align: right;
+    color: ${COLORS.text.primary};
+    font-variant-numeric: tabular-nums;
+  }
   .comic-helper-tag-graph-canvas {
     position: relative;
   }
@@ -2857,6 +2933,7 @@
         favoritesViewCloud: "Tag Cloud",
         favoritesViewGraph: "Graph",
         tagGraphResetView: "Reset view",
+        tagGraphNodeLimit: "Nodes",
         tagCloudEmpty: "No tags yet.",
         tagTypeOther: "other",
         tagTypeReset: "Reset",
@@ -2961,6 +3038,7 @@
         favoritesViewCloud: "タグクラウド",
         favoritesViewGraph: "グラフ",
         tagGraphResetView: "表示を元に戻す",
+        tagGraphNodeLimit: "表示ノード数",
         tagCloudEmpty: "タグがありません。",
         tagTypeOther: "その他",
         tagTypeReset: "リセット",
@@ -3537,7 +3615,7 @@
         borderTop: `1px solid ${COLORS.border.default}`,
         paddingTop: "5px"
       },
-      textContent: `${t("ui.version")}: v${"1.6.0-unstable.8d693ec"} (${t("ui.unstable")})`
+      textContent: `${t("ui.version")}: v${"1.6.0-unstable.3f0fe53"} (${t("ui.unstable")})`
     });
     const contentChildren = [
       closeBtn,
@@ -4316,7 +4394,7 @@
     });
     return section;
   }
-  function createFavoritesModal({ favorites, history, pinnedTags, onRemoveFavorite, onRemoveHistory, onToggleFavorite, onTogglePinTag, onClose, createTagGraph }) {
+  function createFavoritesModal({ favorites, history, pinnedTags, onRemoveFavorite, onRemoveHistory, onToggleFavorite, onTogglePinTag, onClose, createTagGraph, graphNodeLimit, onChangeGraphNodeLimit }) {
     let sortMode = "lastViewedAt";
     let currentFavorites = favorites;
     let currentHistory = history;
@@ -4326,6 +4404,7 @@
     let excludedTypes = /* @__PURE__ */ new Set();
     let favoritesView = "list";
     let graphExcludedTypes = /* @__PURE__ */ new Set();
+    let currentGraphNodeLimit = normalizeTagGraphNodeLimit(graphNodeLimit);
     const closeBtn = createElement("button", {
       className: "comic-helper-modal-close",
       textContent: "×",
@@ -4398,7 +4477,7 @@
       graphExcludedTypes = new Set(types.filter((type) => graphExcludedTypes.has(type)));
       if (!hasChips || graphExcludedTypes.size === types.length) graphExcludedTypes = /* @__PURE__ */ new Set();
       graphTypeFilter.replaceChildren(...hasChips ? [createTagTypeChips(types, graphExcludedTypes, handleToggleGraphType, handleResetGraphTypes)] : []);
-      tagGraph.update(currentFavorites, graphExcludedTypes);
+      tagGraph.update(currentFavorites, graphExcludedTypes, currentGraphNodeLimit);
     }
     function setFavoritesView(view) {
       favoritesView = view;
@@ -4444,7 +4523,38 @@
     });
     const tagGraph = createTagGraph({ onSelectTag: handleCloudTagClick });
     const graphTypeFilter = createElement("div");
-    const graphView = createElement("div", { className: "comic-helper-tag-graph-view" }, [graphTypeFilter, tagGraph.el]);
+    const graphLimitValue = createElement("span", {
+      className: "comic-helper-tag-graph-limit-value",
+      textContent: String(currentGraphNodeLimit)
+    });
+    const graphLimitSlider = createElement("input", {
+      className: "comic-helper-tag-graph-limit-slider",
+      attributes: {
+        type: "range",
+        min: String(TAG_GRAPH_NODE_LIMIT_MIN),
+        max: String(TAG_GRAPH_NODE_LIMIT_MAX),
+        step: String(TAG_GRAPH_NODE_LIMIT_STEP),
+        value: String(currentGraphNodeLimit),
+        "aria-label": t("ui.tagGraphNodeLimit")
+      }
+    });
+    graphLimitSlider.value = String(currentGraphNodeLimit);
+    graphLimitSlider.addEventListener("input", () => {
+      currentGraphNodeLimit = normalizeTagGraphNodeLimit(Number(graphLimitSlider.value));
+      graphLimitValue.textContent = String(currentGraphNodeLimit);
+      rerenderGraphView();
+    });
+    graphLimitSlider.addEventListener("change", () => {
+      currentGraphNodeLimit = normalizeTagGraphNodeLimit(Number(graphLimitSlider.value));
+      graphLimitValue.textContent = String(currentGraphNodeLimit);
+      onChangeGraphNodeLimit?.(currentGraphNodeLimit);
+    });
+    const graphLimitControl = createElement("div", { className: "comic-helper-tag-graph-limit" }, [
+      createElement("span", { className: "comic-helper-tag-graph-limit-label", textContent: t("ui.tagGraphNodeLimit") }),
+      graphLimitSlider,
+      graphLimitValue
+    ]);
+    const graphView = createElement("div", { className: "comic-helper-tag-graph-view" }, [graphTypeFilter, graphLimitControl, tagGraph.el]);
     graphView.style.display = "none";
     rerenderGraphView();
     const viewSwitch = createElement("div", { className: "comic-helper-favorites-view-switch" }, [listViewBtn, cloudViewBtn, graphViewBtn]);
@@ -4528,6 +4638,7 @@
   const DRAG_ALPHA = 0.3;
   const UPDATE_ALPHA = 0.6;
   const ZOOM_SENSITIVITY = 15e-4;
+  const FIT_EASING = 0.1;
   const WHEEL_LINE_HEIGHT = 16;
   function createSvgElement(tag, attributes = {}) {
     const el = document.createElementNS(SVG_NS, tag);
@@ -4555,6 +4666,7 @@
     let bodies = [];
     let alpha = 0;
     let view = { x: 0, y: 0, scale: 1 };
+    let fit = 1;
     let active = false;
     let frame = null;
     let drag = null;
@@ -4567,7 +4679,7 @@
     viewport.append(linkLayer, nodeLayer);
     const svg = createSvgElement("svg", {
       class: "comic-helper-tag-graph-svg",
-      viewBox: `${-800 / 2} ${-500 / 2} ${VIEW_BOX.width} ${VIEW_BOX.height}`
+      viewBox: `${-VIEW_BOX.width / 2} ${-VIEW_BOX.height / 2} ${VIEW_BOX.width} ${VIEW_BOX.height}`
     });
     svg.appendChild(viewport);
     const resetBtn = createElement("button", {
@@ -4584,7 +4696,7 @@
     const el = createElement("div", { className: "comic-helper-tag-graph" }, [emptyEl, canvas]);
     function applyView(next) {
       view = next;
-      viewport.setAttribute("transform", `translate(${view.x} ${view.y}) scale(${view.scale})`);
+      viewport.setAttribute("transform", `translate(${view.x} ${view.y}) scale(${view.scale * fit})`);
     }
     function toPoint(client) {
       return toViewBoxPoint(client, svg.getBoundingClientRect(), VIEW_BOX);
@@ -4614,6 +4726,11 @@
         const next = stepTagGraph(bodies, graph.links, alpha);
         bodies = next.bodies;
         alpha = drag?.id ? Math.max(next.alpha, DRAG_ALPHA) : next.alpha;
+        if (!drag?.id) {
+          const visible = getVisibleViewBox(svg.getBoundingClientRect(), VIEW_BOX);
+          fit += (fitGraphScale(bodies, visible) - fit) * FIT_EASING;
+          applyView(view);
+        }
         renderPositions();
         startAnimation();
       });
@@ -4632,8 +4749,8 @@
     }
     function moveNode(id, client) {
       const point = toPoint(client);
-      const x = (point.x - view.x) / view.scale;
-      const y = (point.y - view.y) / view.scale;
+      const x = (point.x - view.x) / (view.scale * fit);
+      const y = (point.y - view.y) / (view.scale * fit);
       bodies = bodies.map((body) => body.id === id ? { ...body, x, y, fixed: true } : body);
       alpha = Math.max(alpha, DRAG_ALPHA);
       renderPositions();
@@ -4730,7 +4847,7 @@
         nodeEls.set(tag.text, node);
         nodeLayer.appendChild(node);
         const kept = previous.get(tag.text);
-        return kept ? { ...kept, radius } : createGraphBody(tag.text, index, radius);
+        return kept ? { ...kept, radius } : placeGraphBody(tag.text, index, radius, previous, graph.links);
       });
       linkEls = graph.links.map(({ source, target, strength }) => ({
         el: createSvgElement("line", {
@@ -4752,8 +4869,8 @@
     rebuild();
     return {
       el,
-      update: (favorites, excludedTypes) => {
-        const next = buildTagGraph(favorites, excludedTypes);
+      update: (favorites, excludedTypes, limit = TAG_GRAPH_NODE_LIMIT) => {
+        const next = buildTagGraph(favorites, excludedTypes, limit);
         const nextSignature = JSON.stringify([
           next.nodes.map(({ tag, count }) => [tag.text, tag.type, count]),
           next.links
@@ -5203,7 +5320,11 @@
               this.store.togglePinnedTag(tagText);
             },
             onClose: () => this.store.setState({ isFavoritesModalOpen: false }),
-            createTagGraph: createTagGraphView
+            createTagGraph: createTagGraphView,
+            graphNodeLimit: this.store.getTagGraphNodeLimit(),
+            onChangeGraphNodeLimit: (limit) => {
+              this.store.setTagGraphNodeLimit(limit);
+            }
           });
           document.body.appendChild(this.favoritesModalComp.el);
         } else {
@@ -5417,7 +5538,10 @@
     };
     isInputField = (target) => {
       if (!(target instanceof HTMLElement)) return false;
-      return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || !!target.isContentEditable;
+      return (
+        // A slider takes no text, so shortcuts such as Escape must keep working while it has focus
+        target instanceof HTMLInputElement && target.type !== "range" || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || !!target.isContentEditable
+      );
     };
     _isAnyModalOpen = () => {
       const { isMetadataModalOpen, isHelpModalOpen, isSearchModalOpen, isFavoritesModalOpen } = this.store.getState();
