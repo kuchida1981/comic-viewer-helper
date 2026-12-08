@@ -3,7 +3,7 @@
 // @name:ja         マガジン・コミック・ビューア・ヘルパー
 // @author          kuchida1981
 // @namespace       https://github.com/kuchida1981/comic-viewer-helper
-// @version         1.6.0-unstable.3f0fe53
+// @version         1.7.0-unstable.99ac356
 // @description     A Tampermonkey script for specific comic sites that fits images to the viewport and enables precise image-by-image scrolling.
 // @description:ja  特定の漫画サイトで画像をビューポートに合わせ、画像単位のスクロールを可能にするユーザースクリプトです。
 // @license         ISC
@@ -3615,7 +3615,7 @@
         borderTop: `1px solid ${COLORS.border.default}`,
         paddingTop: "5px"
       },
-      textContent: `${t("ui.version")}: v${"1.6.0-unstable.3f0fe53"} (${t("ui.unstable")})`
+      textContent: `${t("ui.version")}: v${"1.7.0-unstable.99ac356"} (${t("ui.unstable")})`
     });
     const contentChildren = [
       closeBtn,
