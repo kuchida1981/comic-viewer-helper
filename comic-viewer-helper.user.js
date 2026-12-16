@@ -3,15 +3,14 @@
 // @name:ja         マガジン・コミック・ビューア・ヘルパー
 // @author          kuchida1981
 // @namespace       https://github.com/kuchida1981/comic-viewer-helper
-// @version         1.6.0
+// @version         1.7.0
 // @description     A Tampermonkey script for specific comic sites that fits images to the viewport and enables precise image-by-image scrolling.
 // @description:ja  特定の漫画サイトで画像をビューポートに合わせ、画像単位のスクロールを可能にするユーザースクリプトです。
 // @license         ISC
-// @match           https://something/magazine/*
-// @match           https://something/fanzine/*
+// @match           https://something/*
 // @updateURL       https://raw.githubusercontent.com/kuchida1981/comic-viewer-helper/stable/comic-viewer-helper.user.js
 // @downloadURL     https://raw.githubusercontent.com/kuchida1981/comic-viewer-helper/stable/comic-viewer-helper.user.js
-// @run-at          document-idle
+// @run-at          document-start
 // @grant           GM_setValue
 // @grant           GM_getValue
 // @grant           GM_deleteValue
@@ -143,7 +142,7 @@
     return data.startsWith(AES_GCM_PREFIX);
   }
   const FAVORITE_PICK_CHANCE = 0.25;
-  function calculateTrends(favorites, limit = 10, pinnedTags = [], selectedTags = []) {
+  function calculateTrends(favorites, limit = 10, pinnedTags = [], selectedTags = [], excludedTypes = /* @__PURE__ */ new Set()) {
     const map = /* @__PURE__ */ new Map();
     for (const fav of favorites) {
       for (const tag of fav.tags ?? []) {
@@ -157,7 +156,7 @@
     }
     const pinnedSet = new Set(pinnedTags);
     const selectedSet = new Set(selectedTags);
-    const withMeta = Array.from(map.values()).map(({ tag, count }) => ({
+    const withMeta = Array.from(map.values()).filter(({ tag }) => !excludedTypes.has(tag.type)).map(({ tag, count }) => ({
       tag,
       count,
       isPinned: pinnedSet.has(tag.text),
@@ -170,6 +169,48 @@
     });
     const results = limit > 0 ? sorted.slice(0, Math.max(limit, selectedSet.size)) : sorted;
     return results.map(({ tag, count, isPinned }) => ({ tag, count, isPinned }));
+  }
+  function calculateTagCloudLevel(count, min, max, levels = 5) {
+    if (max <= min) return Math.ceil(levels / 2);
+    const ratio = (count - min) / (max - min);
+    const level = 1 + Math.round(ratio * (levels - 1));
+    return Math.min(levels, Math.max(1, level));
+  }
+  function arrangeTagCloud(items) {
+    const ranked = [...items].sort((a, b) => b.count - a.count || a.tag.text.localeCompare(b.tag.text));
+    if (ranked.length === 0) return [];
+    const left = [];
+    const right = [];
+    ranked.slice(1).forEach((item, i) => {
+      (i % 2 === 0 ? right : left).push(item);
+    });
+    return [...left.reverse(), ranked[0], ...right];
+  }
+  function getTagTypes(favorites) {
+    const types = /* @__PURE__ */ new Set();
+    for (const fav of favorites) {
+      for (const tag of fav.tags ?? []) {
+        types.add(tag.type);
+      }
+    }
+    const typed = Array.from(types).filter((type) => type !== null).sort();
+    return types.has(null) ? [...typed, null] : typed;
+  }
+  function toggleTagTypeFilter(excludedTypes, allTypes, clickedType) {
+    if (excludedTypes.size === 0) {
+      return new Set(allTypes.filter((type) => type !== clickedType));
+    }
+    const next = new Set(excludedTypes);
+    if (next.has(clickedType)) {
+      next.delete(clickedType);
+      return next;
+    }
+    const activeCount = allTypes.filter((type) => !excludedTypes.has(type)).length;
+    if (activeCount <= 1) {
+      return next;
+    }
+    next.add(clickedType);
+    return next;
   }
   function filterWorksByTags(favorites, selectedTagTexts) {
     if (selectedTagTexts.size === 0) return favorites;
@@ -192,12 +233,13 @@
     return true;
   }
   function getPrimaryVisibleImageIndex(imgs, windowHeight) {
-    if (!imgs || !Array.isArray(imgs) || imgs.length === 0) return -1;
+    const list = Array.isArray(imgs) ? imgs : [];
+    if (list.length === 0) return -1;
     let maxVisibleHeight = 0;
     let minDistanceToCenter = Infinity;
     let primaryIndex = -1;
     const viewportCenter = windowHeight / 2;
-    imgs.forEach((img, index) => {
+    list.forEach((img, index) => {
       if (!img || typeof img.getBoundingClientRect !== "function") {
         return;
       }
@@ -215,10 +257,6 @@
     });
     return primaryIndex;
   }
-  function getImageElementByIndex(imgs, index) {
-    if (index < 0 || index >= imgs.length) return null;
-    return imgs[index];
-  }
   function isEligibleForPairing(i, total, spreadOffset) {
     const effectiveIndex = i - spreadOffset;
     const isPairingPosition = effectiveIndex >= 0 && effectiveIndex % 2 === 0;
@@ -226,205 +264,11 @@
     const isNextLastPage = i + 1 === total - 1;
     return isPairingPosition && i + 1 < total && !isFirstPage && !isNextLastPage;
   }
-  function getPairingInfo(allImages, i, spreadOffset, isDualViewEnabled) {
-    if (!isDualViewEnabled || !isEligibleForPairing(i, allImages.length, spreadOffset)) {
-      return { pairWithNext: false, nextImg: null };
-    }
-    const img = allImages[i];
-    const candidate = allImages[i + 1];
-    if (img && candidate && typeof img.naturalWidth === "number" && typeof candidate.naturalWidth === "number") {
-      const isLandscape = img.naturalWidth > img.naturalHeight;
-      const nextIsLandscape = candidate.naturalWidth > candidate.naturalHeight;
-      if (shouldPairWithNext({ isLandscape }, { isLandscape: nextIsLandscape }, isDualViewEnabled)) {
-        return { pairWithNext: true, nextImg: candidate };
-      }
-    }
-    return { pairWithNext: false, nextImg: null };
-  }
-  function applyRowLayout(wrapper, img, nextImg, viewport) {
-    Object.assign(wrapper.style, {
-      display: "flex",
-      justifyContent: "center",
-      alignItems: "center",
-      width: "100vw",
-      maxWidth: "100vw",
-      marginLeft: "calc(50% - 50vw)",
-      marginRight: "calc(50% - 50vw)",
-      height: "100vh",
-      marginBottom: "0",
-      position: "relative",
-      boxSizing: "border-box"
-    });
-    if (nextImg) {
-      wrapper.style.flexDirection = "row-reverse";
-      [img, nextImg].forEach((im) => {
-        Object.assign(im.style, {
-          maxWidth: "50%",
-          maxHeight: "100%",
-          width: "auto",
-          height: "auto",
-          objectFit: "contain",
-          margin: "0",
-          display: "block"
-        });
-      });
-      if (wrapper.children[0] !== img || wrapper.children[1] !== nextImg || wrapper.children.length !== 2) {
-        wrapper.replaceChildren(img, nextImg);
-      }
-    } else {
-      wrapper.style.flexDirection = "row";
-      Object.assign(img.style, {
-        maxWidth: `${viewport.vw}px`,
-        maxHeight: `${viewport.vh}px`,
-        width: "auto",
-        height: "auto",
-        display: "block",
-        margin: "0 auto",
-        flexShrink: "0",
-        objectFit: "contain"
-      });
-      if (wrapper.children.length !== 1 || wrapper.children[0] !== img) {
-        wrapper.replaceChildren(img);
-      }
-    }
-  }
-  function fitImagesToViewport(container, spreadOffset = 0, isDualViewEnabled = false) {
-    if (!container) return;
-    const viewport = { vw: window.innerWidth, vh: window.innerHeight };
-    Object.assign(container.style, {
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      padding: "0",
-      margin: "0",
-      width: "100%",
-      maxWidth: "none"
-    });
-    const allImages = Array.from(container.querySelectorAll("img"));
-    const existingWrappers = Array.from(container.querySelectorAll(".comic-row-wrapper"));
-    let wrapperIndex = 0;
-    for (let i = 0; i < allImages.length; i++) {
-      const img = allImages[i];
-      if (!img || typeof img.naturalWidth !== "number") continue;
-      const { pairWithNext, nextImg } = getPairingInfo(allImages, i, spreadOffset, isDualViewEnabled);
-      const wrapper = existingWrappers[wrapperIndex];
-      if (wrapper === void 0) {
-        const newWrapper = document.createElement("div");
-        newWrapper.className = "comic-row-wrapper";
-        container.appendChild(newWrapper);
-        applyRowLayout(newWrapper, img, nextImg, viewport);
-      } else {
-        container.appendChild(wrapper);
-        applyRowLayout(wrapper, img, nextImg, viewport);
-      }
-      if (pairWithNext) i++;
-      wrapperIndex++;
-    }
-    while (wrapperIndex < existingWrappers.length) {
-      existingWrappers[wrapperIndex].remove();
-      wrapperIndex++;
-    }
-  }
-  function revertToOriginal(originalImages, container) {
-    if (!container) return;
-    container.style.cssText = "";
-    if (!originalImages || !Array.isArray(originalImages)) return;
-    originalImages.forEach((img) => {
-      if (img && img.style) {
-        img.style.cssText = "";
-      }
-      if (img instanceof Node) {
-        container.appendChild(img);
-      }
-    });
-    const wrappers = container.querySelectorAll(".comic-row-wrapper");
-    wrappers.forEach((w) => w.remove());
-  }
-  function getClickNavigationDirection(img) {
-    const wrapper = img.parentElement;
-    if (!wrapper || !wrapper.classList.contains("comic-row-wrapper")) {
-      return "next";
-    }
-    const siblings = Array.from(wrapper.querySelectorAll("img"));
-    if (siblings.length < 2) {
-      return "next";
-    }
-    return img === siblings[0] ? "prev" : "next";
-  }
   function getNavigationDirection(event, threshold = 50) {
     if (Math.abs(event.deltaY) < threshold) {
       return "none";
     }
     return event.deltaY > 0 ? "next" : "prev";
-  }
-  async function waitForImageLoad(img, timeout = 5e3) {
-    if (!img) return Promise.resolve();
-    if (img.complete && img.naturalHeight !== 0) {
-      return;
-    }
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        cleanup();
-        resolve();
-      }, timeout);
-      const onLoad = () => {
-        cleanup();
-        resolve();
-      };
-      const onError = () => {
-        cleanup();
-        resolve();
-      };
-      const cleanup = () => {
-        clearTimeout(timer);
-        if (img && typeof img.removeEventListener === "function") {
-          img.removeEventListener("load", onLoad);
-          img.removeEventListener("error", onError);
-        }
-      };
-      if (img && typeof img.addEventListener === "function") {
-        img.addEventListener("load", onLoad);
-        img.addEventListener("error", onError);
-      } else {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-  }
-  function forceImageLoad(img) {
-    if (!img) return;
-    if (typeof img.getAttribute === "function" && img.getAttribute("loading") === "lazy") {
-      img.setAttribute("loading", "eager");
-    }
-    if ("decode" in img && typeof img.decode === "function") {
-      img.decode().catch(() => {
-      });
-    }
-  }
-  function triggerImageDecode(img) {
-    if (img && !img.complete) {
-      img.loading = "eager";
-      if ("decode" in img && typeof img.decode === "function") {
-        img.decode().catch(() => {
-        });
-      }
-    }
-  }
-  function preloadImages(images, currentIndex, count = 3) {
-    if (!images || !Array.isArray(images) || images.length === 0) return;
-    for (let i = 1; i <= count; i++) {
-      const nextIndex = currentIndex + i;
-      if (nextIndex < images.length) {
-        triggerImageDecode(images[nextIndex]);
-      }
-    }
-    const prevCount = Math.min(count, 2);
-    for (let i = 1; i <= prevCount; i++) {
-      const prevIndex = currentIndex - i;
-      if (prevIndex >= 0) {
-        triggerImageDecode(images[prevIndex]);
-      }
-    }
   }
   function toCandidates(works) {
     if (!Array.isArray(works)) return [];
@@ -436,36 +280,39 @@
     }
     return res;
   }
-  function normalizeUrl(url) {
+  function normalizeUrl(url, baseOrigin) {
     try {
-      let base;
-      if (typeof window !== "undefined" && window.location) {
-        base = window.location.origin;
-      }
-      if (!base || base === "null" || base === "undefined") {
-        base = "http://localhost";
-      }
+      const base = baseOrigin && baseOrigin !== "null" && baseOrigin !== "undefined" ? baseOrigin : "http://localhost";
       const u = new URL(url, base);
       return u.origin + u.pathname;
     } catch {
       return url;
     }
   }
+  function extractOrigin(url) {
+    try {
+      return new URL(url).origin;
+    } catch {
+      return void 0;
+    }
+  }
   function getLuckyCandidatesCount(metadata, luckyHistory, currentUrl, searchCache, favorites = []) {
-    const normalizedCurrent = normalizeUrl(currentUrl);
-    const normalizedHistory = luckyHistory.map((h) => normalizeUrl(h));
+    const origin = extractOrigin(currentUrl);
+    const normalizedCurrent = normalizeUrl(currentUrl, origin);
+    const normalizedHistory = luckyHistory.map((h) => normalizeUrl(h, origin));
     const pool = getDiscoveryPool(metadata, searchCache, favorites);
     const excludeSet = /* @__PURE__ */ new Set();
     excludeSet.add(normalizedCurrent);
     normalizedHistory.forEach((h) => excludeSet.add(h));
-    return pool.filter((w) => !excludeSet.has(normalizeUrl(w.href))).length;
+    return pool.filter((w) => !excludeSet.has(normalizeUrl(w.href, origin))).length;
   }
   function isLuckyPoolDepleted(metadata, luckyHistory, currentUrl, searchCache, favorites = [], threshold = 5) {
     return getLuckyCandidatesCount(metadata, luckyHistory, currentUrl, searchCache, favorites) < threshold;
   }
   function pickRandomWork(metadata, luckyHistory, currentUrl, searchCache, favorites = []) {
-    const normalizedCurrent = normalizeUrl(currentUrl);
-    const normalizedHistory = luckyHistory.map((h) => normalizeUrl(h));
+    const origin = extractOrigin(currentUrl);
+    const normalizedCurrent = normalizeUrl(currentUrl, origin);
+    const normalizedHistory = luckyHistory.map((h) => normalizeUrl(h, origin));
     const getFilteredPool = (excludeHistoryCount) => {
       const pool = getDiscoveryPool(metadata, searchCache, favorites);
       const excludeSet = /* @__PURE__ */ new Set();
@@ -475,7 +322,7 @@
       } else if (typeof excludeHistoryCount === "number" && excludeHistoryCount > 0) {
         normalizedHistory.slice(0, excludeHistoryCount).forEach((h) => excludeSet.add(h));
       }
-      return pool.filter((w) => !excludeSet.has(normalizeUrl(w.href)));
+      return pool.filter((w) => !excludeSet.has(normalizeUrl(w.href, origin)));
     };
     let candidates = getFilteredPool("all");
     if (candidates.length === 0) {
@@ -486,7 +333,7 @@
     }
     if (candidates.length === 0) return null;
     const favoritePool = toCandidates(favorites).filter(
-      (f) => candidates.some((c) => normalizeUrl(c.href) === normalizeUrl(f.href))
+      (f) => candidates.some((c) => normalizeUrl(c.href, origin) === normalizeUrl(f.href, origin))
     );
     if (favoritePool.length > 0 && Math.random() < FAVORITE_PICK_CHANCE) {
       const target = favoritePool[Math.floor(Math.random() * favoritePool.length)];
@@ -498,12 +345,12 @@
   }
   function getDiscoveryPool(metadata, searchCache, favorites = []) {
     const sources = [];
-    if (metadata.relatedWorks) {
+    if (Array.isArray(metadata.relatedWorks)) {
       for (const w of metadata.relatedWorks) {
         if (!w.isPrivate && w.href) sources.push({ href: w.href });
       }
     }
-    if (searchCache && searchCache.results) {
+    if (searchCache?.results) {
       sources.push(...toCandidates(searchCache.results.results));
     }
     sources.push(...toCandidates(favorites));
@@ -518,6 +365,218 @@
     }
     return uniquePool;
   }
+  function isSameOriginReferrer(referrer, currentUrl) {
+    if (!referrer) return false;
+    try {
+      return new URL(referrer).origin === new URL(currentUrl).origin;
+    } catch {
+      return false;
+    }
+  }
+  function pickLastViewed(history) {
+    let latest = null;
+    for (const entry of history) {
+      if (!latest || entry.lastViewedAt > latest.lastViewedAt) latest = entry;
+    }
+    return latest;
+  }
+  function resolveRedirectTarget(ctx) {
+    if (!ctx.enabled) return null;
+    if (ctx.isWorkUrl(ctx.currentUrl)) return null;
+    if (ctx.navigationType === "reload" || ctx.navigationType === "back_forward") return null;
+    if (isSameOriginReferrer(ctx.referrer, ctx.currentUrl)) return null;
+    const latest = pickLastViewed(ctx.history);
+    if (!latest) return null;
+    const origin = extractOrigin(ctx.currentUrl);
+    if (normalizeUrl(latest.href, origin) === normalizeUrl(ctx.currentUrl, origin)) return null;
+    if (!ctx.isWorkUrl(latest.href)) return null;
+    return latest.href;
+  }
+  const TAG_GRAPH_NODE_LIMIT_MIN = 10;
+  const TAG_GRAPH_NODE_LIMIT_MAX = 100;
+  const TAG_GRAPH_NODE_LIMIT_STEP = 10;
+  const TAG_GRAPH_NODE_LIMIT = 50;
+  const TAG_GRAPH_MIN_CO_OCCURRENCE = 2;
+  const TAG_GRAPH_LINKS_PER_NODE = 3;
+  function normalizeTagGraphNodeLimit(value) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return TAG_GRAPH_NODE_LIMIT;
+    const clamped = Math.max(TAG_GRAPH_NODE_LIMIT_MIN, Math.min(TAG_GRAPH_NODE_LIMIT_MAX, value));
+    return Math.round(clamped / TAG_GRAPH_NODE_LIMIT_STEP) * TAG_GRAPH_NODE_LIMIT_STEP;
+  }
+  function uniqueTags(tags) {
+    return Array.from(new Map(tags.map((tag) => [tag.text, tag])).values());
+  }
+  function countTagPairs(works, ids) {
+    const pairs = /* @__PURE__ */ new Map();
+    for (const work of works) {
+      const texts = work.tags.map((tag) => tag.text).filter((text) => ids.has(text)).sort();
+      texts.forEach((source, i) => {
+        for (const target of texts.slice(i + 1)) {
+          const key = JSON.stringify([source, target]);
+          const together = (pairs.get(key)?.together ?? 0) + 1;
+          pairs.set(key, { source, target, together });
+        }
+      });
+    }
+    return Array.from(pairs.values());
+  }
+  function pruneTagLinks(links) {
+    const ranked = [...links].sort((a, b) => b.strength - a.strength || a.source.localeCompare(b.source) || a.target.localeCompare(b.target));
+    const used = /* @__PURE__ */ new Map();
+    return ranked.filter(({ source, target }) => {
+      const sourceUsed = used.get(source) ?? 0;
+      const targetUsed = used.get(target) ?? 0;
+      used.set(source, sourceUsed + 1);
+      used.set(target, targetUsed + 1);
+      return sourceUsed < TAG_GRAPH_LINKS_PER_NODE || targetUsed < TAG_GRAPH_LINKS_PER_NODE;
+    });
+  }
+  function buildTagGraph(favorites, excludedTypes = /* @__PURE__ */ new Set(), limit = TAG_GRAPH_NODE_LIMIT) {
+    const works = favorites.map((work) => ({ ...work, tags: uniqueTags(work.tags ?? []) }));
+    const nodes = calculateTrends(works, 0, [], [], excludedTypes).sort((a, b) => b.count - a.count || a.tag.text.localeCompare(b.tag.text)).slice(0, limit).map(({ tag, count }) => ({ tag, count }));
+    const counts = new Map(nodes.map(({ tag, count }) => [tag.text, count]));
+    const candidates = countTagPairs(works, new Set(counts.keys())).filter(({ together }) => together >= TAG_GRAPH_MIN_CO_OCCURRENCE).map(({ source, target, together }) => ({
+      source,
+      target,
+      strength: together / (counts.get(source) + counts.get(target) - together)
+    }));
+    return { nodes, links: pruneTagLinks(candidates) };
+  }
+  const GRAPH_ALPHA_MIN = 0.02;
+  const GRAPH_ALPHA_DECAY = 0.985;
+  const GRAPH_REPULSION = 120;
+  const GRAPH_COLLISION_PADDING = 28;
+  const GRAPH_COLLISION_STRENGTH = 0.25;
+  const GRAPH_LINK_LENGTH = 80;
+  const GRAPH_LINK_STRENGTH = 0.12;
+  const GRAPH_GRAVITY_X = 0.025;
+  const GRAPH_GRAVITY_Y = 0.07;
+  const GRAPH_ISOLATED_GRAVITY_FACTOR = 3;
+  const GRAPH_DAMPING = 0.8;
+  const GRAPH_MAX_SPEED = 20;
+  const GRAPH_NEIGHBOR_OFFSET = 12;
+  const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+  function createGraphBody(id, index, radius) {
+    const distance = 30 * Math.sqrt(index + 0.5);
+    const angle = index * GOLDEN_ANGLE;
+    return {
+      id,
+      x: distance * Math.cos(angle),
+      y: distance * Math.sin(angle),
+      vx: 0,
+      vy: 0,
+      radius,
+      fixed: false
+    };
+  }
+  function placeGraphBody(id, index, radius, previous, links) {
+    const neighbors = [];
+    for (const link of links) {
+      const neighborId = link.source === id ? link.target : link.target === id ? link.source : null;
+      if (neighborId !== null) {
+        const neighbor = previous.get(neighborId);
+        if (neighbor) neighbors.push(neighbor);
+      }
+    }
+    if (neighbors.length === 0) return createGraphBody(id, index, radius);
+    const avgX = neighbors.reduce((sum, n) => sum + n.x, 0) / neighbors.length;
+    const avgY = neighbors.reduce((sum, n) => sum + n.y, 0) / neighbors.length;
+    const angle = index * GOLDEN_ANGLE;
+    return {
+      id,
+      x: avgX + GRAPH_NEIGHBOR_OFFSET * Math.cos(angle),
+      y: avgY + GRAPH_NEIGHBOR_OFFSET * Math.sin(angle),
+      vx: 0,
+      vy: 0,
+      radius,
+      fixed: false
+    };
+  }
+  function applyForce(a, b, fx, fy) {
+    a.vx += fx;
+    a.vy += fy;
+    b.vx -= fx;
+    b.vy -= fy;
+  }
+  function applyRepulsion(a, b, alpha, repulsionScale) {
+    const dx = b.x - a.x || (a.y === b.y ? 1 : 0);
+    const dy = b.y - a.y;
+    const distance = Math.max(1, Math.hypot(dx, dy));
+    const overlap = Math.max(0, a.radius + b.radius + GRAPH_COLLISION_PADDING - distance);
+    const force = (GRAPH_REPULSION * repulsionScale / distance + overlap * GRAPH_COLLISION_STRENGTH) * alpha;
+    applyForce(a, b, -(dx / distance) * force, -(dy / distance) * force);
+  }
+  function applySpring(a, b, stiffness, alpha) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const distance = Math.max(1, Math.hypot(dx, dy));
+    const force = (distance - GRAPH_LINK_LENGTH) * GRAPH_LINK_STRENGTH * stiffness * alpha;
+    applyForce(a, b, dx / distance * force, dy / distance * force);
+  }
+  function moveBody(body, gravity) {
+    if (body.fixed) {
+      body.vx = 0;
+      body.vy = 0;
+      return;
+    }
+    const clamp = (v) => Math.max(-GRAPH_MAX_SPEED, Math.min(GRAPH_MAX_SPEED, v));
+    body.vx = clamp((body.vx - body.x * GRAPH_GRAVITY_X * gravity) * GRAPH_DAMPING);
+    body.vy = clamp((body.vy - body.y * GRAPH_GRAVITY_Y * gravity) * GRAPH_DAMPING);
+    body.x += body.vx;
+    body.y += body.vy;
+  }
+  function stepTagGraph(bodies, links, alpha) {
+    const next = bodies.map((body) => ({ ...body }));
+    const repulsionScale = next.length > TAG_GRAPH_NODE_LIMIT ? TAG_GRAPH_NODE_LIMIT / next.length : 1;
+    next.forEach((a, i) => {
+      for (const b of next.slice(i + 1)) applyRepulsion(a, b, alpha, repulsionScale);
+    });
+    const byId = new Map(next.map((body) => [body.id, body]));
+    const degrees = /* @__PURE__ */ new Map();
+    for (const { source, target } of links) {
+      degrees.set(source, (degrees.get(source) ?? 0) + 1);
+      degrees.set(target, (degrees.get(target) ?? 0) + 1);
+    }
+    for (const { source, target, strength } of links) {
+      const a = byId.get(source);
+      const b = byId.get(target);
+      if (a && b) applySpring(a, b, (0.5 + strength) / Math.min(degrees.get(source), degrees.get(target)), alpha);
+    }
+    for (const body of next) moveBody(body, degrees.has(body.id) ? alpha : alpha * GRAPH_ISOLATED_GRAVITY_FACTOR);
+    return { bodies: next, alpha: alpha * GRAPH_ALPHA_DECAY };
+  }
+  function getVisibleViewBox(rect, viewBox) {
+    const scale = Math.min(rect.width / viewBox.width, rect.height / viewBox.height);
+    if (!scale) return viewBox;
+    return { width: rect.width / scale, height: rect.height / scale };
+  }
+  const GRAPH_LABEL_HALF_WIDTH = 30;
+  const GRAPH_LABEL_HEIGHT = 16;
+  function fitGraphScale(bodies, viewBox) {
+    return bodies.reduce((scale, { x, y, radius }) => Math.min(
+      scale,
+      viewBox.width / 2 / (Math.abs(x) + Math.max(radius, GRAPH_LABEL_HALF_WIDTH)),
+      viewBox.height / 2 / (Math.abs(y) + radius + GRAPH_LABEL_HEIGHT)
+    ), 1);
+  }
+  const GRAPH_MIN_SCALE = 0.3;
+  const GRAPH_MAX_SCALE = 4;
+  function zoomGraphView(view, point, factor) {
+    const scale = Math.max(GRAPH_MIN_SCALE, Math.min(GRAPH_MAX_SCALE, view.scale * factor));
+    const ratio = scale / view.scale;
+    return {
+      x: point.x - (point.x - view.x) * ratio,
+      y: point.y - (point.y - view.y) * ratio,
+      scale
+    };
+  }
+  function toViewBoxPoint(client, rect, viewBox) {
+    const scale = Math.min(rect.width / viewBox.width, rect.height / viewBox.height) || 1;
+    return {
+      x: (client.x - rect.left - rect.width / 2) / scale,
+      y: (client.y - rect.top - rect.height / 2) / scale
+    };
+  }
   const STORAGE_KEYS = {
     DUAL_VIEW: "comic-viewer-helper-dual-view",
     GUI_POS: "comic-viewer-helper-gui-pos",
@@ -531,7 +590,9 @@
     AUTOPLAY_INTERVAL: "comic-viewer-helper-autoplay-interval",
     LUCKY_HISTORY: "comic-viewer-helper-lucky-history",
     PINNED_TAGS: "comic-viewer-helper-pinned-tags",
-    SYNC_CONFIG: "comic-viewer-helper-sync-config"
+    SYNC_CONFIG: "comic-viewer-helper-sync-config",
+    REDIRECT_ENABLED: "comic-viewer-helper-redirect-enabled",
+    TAG_GRAPH_NODE_LIMIT: "comic-viewer-helper-tag-graph-node-limit"
   };
   const MAX_SEARCH_HISTORY = 3;
   class Store {
@@ -565,6 +626,7 @@
         pinnedTags: this._loadPinnedTags(),
         isAutoplayEnabled: GM_getValue(STORAGE_KEYS.AUTOPLAY_ENABLED) === "true",
         autoplayInterval: parseInt(GM_getValue(STORAGE_KEYS.AUTOPLAY_INTERVAL) || "5", 10),
+        isRedirectEnabled: GM_getValue(STORAGE_KEYS.REDIRECT_ENABLED) === "true",
         syncConfig: this._loadSyncConfig(),
         syncLastError: null
       };
@@ -596,6 +658,7 @@
       if ("guiPos" in patch) GM_setValue(STORAGE_KEYS.GUI_POS, JSON.stringify(patch.guiPos));
       if ("isAutoplayEnabled" in patch) GM_setValue(STORAGE_KEYS.AUTOPLAY_ENABLED, String(patch.isAutoplayEnabled));
       if ("autoplayInterval" in patch) GM_setValue(STORAGE_KEYS.AUTOPLAY_INTERVAL, String(patch.autoplayInterval));
+      if ("isRedirectEnabled" in patch) GM_setValue(STORAGE_KEYS.REDIRECT_ENABLED, String(patch.isRedirectEnabled));
       if ("syncConfig" in patch) GM_setValue(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify(patch.syncConfig));
       this._persistSearchRelatedChanges(patch);
       this._persistLuckyHistory(patch);
@@ -666,11 +729,12 @@
       this.state[key] = value;
     };
     addLuckyHistory = (work) => {
-      const normalizedUrl = normalizeUrl(work.href);
+      const origin = typeof window !== "undefined" ? window.location.origin : void 0;
+      const normalizedUrl = normalizeUrl(work.href, origin);
       const now = Date.now();
       const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1e3;
       const existing = this.state.luckyHistory.find(
-        (entry) => normalizeUrl(entry.href) === normalizedUrl
+        (entry) => normalizeUrl(entry.href, origin) === normalizedUrl
       );
       let newHistory;
       if (existing) {
@@ -680,7 +744,7 @@
           lastViewedAt: now,
           viewCount: shouldIncrement ? existing.viewCount + 1 : existing.viewCount
         };
-        newHistory = [updated, ...this.state.luckyHistory.filter((e) => normalizeUrl(e.href) !== normalizedUrl)];
+        newHistory = [updated, ...this.state.luckyHistory.filter((e) => normalizeUrl(e.href, origin) !== normalizedUrl)];
       } else {
         const newEntry = {
           ...work,
@@ -697,6 +761,14 @@
       const { pinnedTags } = this.state;
       const newPinnedTags = pinnedTags.includes(tagText) ? pinnedTags.filter((t2) => t2 !== tagText) : [...pinnedTags, tagText];
       this.setState({ pinnedTags: newPinnedTags });
+    };
+    getTagGraphNodeLimit = () => {
+      const saved = GM_getValue(STORAGE_KEYS.TAG_GRAPH_NODE_LIMIT);
+      const parsed = typeof saved === "number" ? saved : typeof saved === "string" && saved.trim() !== "" ? Number(saved) : NaN;
+      return normalizeTagGraphNodeLimit(parsed);
+    };
+    setTagGraphNodeLimit = (limit) => {
+      GM_setValue(STORAGE_KEYS.TAG_GRAPH_NODE_LIMIT, String(normalizeTagGraphNodeLimit(limit)));
     };
     _loadSearchHistory = () => {
       try {
@@ -806,6 +878,7 @@
     };
   }
   const CONTAINER_SELECTOR = "#post-comic";
+  const WORK_PATH_PATTERN = /^\/(magazine|fanzine)\/.+/;
   const TAG_TYPES = ["artist", "character", "circle", "fanzine", "genre", "magazine", "parody"];
   function getTagType(href) {
     try {
@@ -824,6 +897,13 @@
   const DefaultAdapter = {
     // Always match as a fallback (should be checked last)
     match: () => true,
+    isWorkPage: (url) => {
+      try {
+        return WORK_PATH_PATTERN.test(new URL(url, "http://localhost").pathname);
+      } catch {
+        return false;
+      }
+    },
     getContainer: () => document.querySelector(CONTAINER_SELECTOR),
     getImages: () => Array.from(document.querySelectorAll(`${CONTAINER_SELECTOR} img`)),
     searchConfig: {
@@ -839,11 +919,11 @@
     },
     getMetadata: () => {
       const titleEl = document.querySelector("h1");
-      const title = titleEl?.textContent?.trim() || "Unknown Title";
+      const title = titleEl?.textContent.trim() || "Unknown Title";
       const tags = Array.from(document.querySelectorAll("#post-tag a")).map((a) => {
         const href = a.href;
         return {
-          text: a.textContent?.trim() || "",
+          text: a.textContent.trim() || "",
           href,
           type: getTagType(href)
         };
@@ -852,7 +932,7 @@
         const anchor = el.closest("a");
         const img = el.querySelector("img");
         const titleEl2 = el.querySelector("span") || anchor?.querySelector("span");
-        const title2 = titleEl2?.textContent?.trim() || "Untitled";
+        const title2 = titleEl2?.textContent.trim() || "Untitled";
         return {
           title: title2,
           href: anchor?.href || "",
@@ -867,13 +947,13 @@
         const img = a.querySelector(".post-list-image img");
         const titleEl = a.querySelector(":scope > span");
         return {
-          title: titleEl?.textContent?.trim() || "",
+          title: titleEl?.textContent.trim() || "",
           href: a.getAttribute("href") || "",
           thumb: img?.getAttribute("src") || ""
         };
       });
       const totalCountEl = doc.querySelector("div.page-h > span");
-      const totalCount = totalCountEl?.textContent?.trim() || null;
+      const totalCount = totalCountEl?.textContent.trim() || null;
       const nextPageUrl = doc.querySelector("div.wp-pagenavi a.nextpostslink")?.getAttribute("href") || null;
       const pagination = [];
       const pagenavi = doc.querySelector(".wp-pagenavi");
@@ -891,7 +971,7 @@
             else if (isPrev) type = "prev";
             else if (isExtend) type = "extend";
             pagination.push({
-              label: el.textContent?.trim() || "",
+              label: el.textContent.trim() || "",
               url: el.getAttribute("href"),
               isCurrent,
               type
@@ -902,6 +982,214 @@
       return { results, totalCount, nextPageUrl, pagination };
     }
   };
+  function hasStyleProp(el) {
+    return Boolean(el.style);
+  }
+  function hasNumericNaturalWidth(el) {
+    return el !== void 0 && typeof el.naturalWidth === "number";
+  }
+  function hasFunctionProp(obj, prop) {
+    return typeof obj[prop] === "function";
+  }
+  function getImageElementByIndex(imgs, index) {
+    if (index < 0 || index >= imgs.length) return null;
+    return imgs[index];
+  }
+  function getPairingInfo(allImages, i, spreadOffset, isDualViewEnabled) {
+    if (!isDualViewEnabled || !isEligibleForPairing(i, allImages.length, spreadOffset)) {
+      return { pairWithNext: false, nextImg: null };
+    }
+    const img = allImages[i];
+    const candidate = allImages.at(i + 1);
+    if (hasNumericNaturalWidth(img) && hasNumericNaturalWidth(candidate) && candidate) {
+      const isLandscape = img.naturalWidth > img.naturalHeight;
+      const nextIsLandscape = candidate.naturalWidth > candidate.naturalHeight;
+      if (shouldPairWithNext({ isLandscape }, { isLandscape: nextIsLandscape }, isDualViewEnabled)) {
+        return { pairWithNext: true, nextImg: candidate };
+      }
+    }
+    return { pairWithNext: false, nextImg: null };
+  }
+  function applyRowLayout(wrapper, img, nextImg, viewport) {
+    Object.assign(wrapper.style, {
+      display: "flex",
+      justifyContent: "center",
+      alignItems: "center",
+      width: "100vw",
+      maxWidth: "100vw",
+      marginLeft: "calc(50% - 50vw)",
+      marginRight: "calc(50% - 50vw)",
+      height: "100vh",
+      marginBottom: "0",
+      position: "relative",
+      boxSizing: "border-box"
+    });
+    if (nextImg) {
+      wrapper.style.flexDirection = "row-reverse";
+      [img, nextImg].forEach((im) => {
+        Object.assign(im.style, {
+          maxWidth: "50%",
+          maxHeight: "100%",
+          width: "auto",
+          height: "auto",
+          objectFit: "contain",
+          margin: "0",
+          display: "block"
+        });
+      });
+      if (wrapper.children[0] !== img || wrapper.children[1] !== nextImg || wrapper.children.length !== 2) {
+        wrapper.replaceChildren(img, nextImg);
+      }
+    } else {
+      wrapper.style.flexDirection = "row";
+      Object.assign(img.style, {
+        maxWidth: `${viewport.vw}px`,
+        maxHeight: `${viewport.vh}px`,
+        width: "auto",
+        height: "auto",
+        display: "block",
+        margin: "0 auto",
+        flexShrink: "0",
+        objectFit: "contain"
+      });
+      if (wrapper.children.length !== 1 || wrapper.children[0] !== img) {
+        wrapper.replaceChildren(img);
+      }
+    }
+  }
+  function fitImagesToViewport(container, spreadOffset = 0, isDualViewEnabled = false) {
+    if (!container) return;
+    const viewport = { vw: window.innerWidth, vh: window.innerHeight };
+    Object.assign(container.style, {
+      display: "flex",
+      flexDirection: "column",
+      alignItems: "center",
+      padding: "0",
+      margin: "0",
+      width: "100%",
+      maxWidth: "none"
+    });
+    const allImages = Array.from(container.querySelectorAll("img"));
+    const existingWrappers = Array.from(container.querySelectorAll(".comic-row-wrapper"));
+    let wrapperIndex = 0;
+    for (let i = 0; i < allImages.length; i++) {
+      const img = allImages[i];
+      if (!hasNumericNaturalWidth(img)) continue;
+      const { pairWithNext, nextImg } = getPairingInfo(allImages, i, spreadOffset, isDualViewEnabled);
+      const wrapper = existingWrappers.at(wrapperIndex);
+      if (wrapper === void 0) {
+        const newWrapper = document.createElement("div");
+        newWrapper.className = "comic-row-wrapper";
+        container.appendChild(newWrapper);
+        applyRowLayout(newWrapper, img, nextImg, viewport);
+      } else {
+        container.appendChild(wrapper);
+        applyRowLayout(wrapper, img, nextImg, viewport);
+      }
+      if (pairWithNext) i++;
+      wrapperIndex++;
+    }
+    while (wrapperIndex < existingWrappers.length) {
+      existingWrappers[wrapperIndex].remove();
+      wrapperIndex++;
+    }
+  }
+  function revertToOriginal(originalImages, container) {
+    if (!container) return;
+    container.style.cssText = "";
+    if (!Array.isArray(originalImages)) return;
+    originalImages.forEach((img) => {
+      if (!img) return;
+      if (hasStyleProp(img)) {
+        img.style.cssText = "";
+      }
+      if (img instanceof Node) {
+        container.appendChild(img);
+      }
+    });
+    const wrappers = container.querySelectorAll(".comic-row-wrapper");
+    wrappers.forEach((w) => w.remove());
+  }
+  function getClickNavigationDirection(img) {
+    const wrapper = img.parentElement;
+    if (!wrapper || !wrapper.classList.contains("comic-row-wrapper")) {
+      return "next";
+    }
+    const siblings = Array.from(wrapper.querySelectorAll("img"));
+    if (siblings.length < 2) {
+      return "next";
+    }
+    return img === siblings[0] ? "prev" : "next";
+  }
+  async function waitForImageLoad(img, timeout = 5e3) {
+    if (!img) return Promise.resolve();
+    if (img.complete && img.naturalHeight !== 0) {
+      return;
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, timeout);
+      const onLoad = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = () => {
+        cleanup();
+        resolve();
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (hasFunctionProp(img, "removeEventListener")) {
+          img.removeEventListener("load", onLoad);
+          img.removeEventListener("error", onError);
+        }
+      };
+      if (hasFunctionProp(img, "addEventListener")) {
+        img.addEventListener("load", onLoad);
+        img.addEventListener("error", onError);
+      } else {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  }
+  function forceImageLoad(img) {
+    if (!img) return;
+    if (hasFunctionProp(img, "getAttribute") && img.getAttribute("loading") === "lazy") {
+      img.setAttribute("loading", "eager");
+    }
+    if ("decode" in img && typeof img.decode === "function") {
+      img.decode().catch(() => {
+      });
+    }
+  }
+  function triggerImageDecode(img) {
+    if (img && !img.complete) {
+      img.loading = "eager";
+      if ("decode" in img && typeof img.decode === "function") {
+        img.decode().catch(() => {
+        });
+      }
+    }
+  }
+  function preloadImages(images, currentIndex, count = 3) {
+    if (!Array.isArray(images) || images.length === 0) return;
+    for (let i = 1; i <= count; i++) {
+      const nextIndex = currentIndex + i;
+      if (nextIndex < images.length) {
+        triggerImageDecode(images[nextIndex]);
+      }
+    }
+    const prevCount = Math.min(count, 2);
+    for (let i = 1; i <= prevCount; i++) {
+      const prevIndex = currentIndex - i;
+      if (prevIndex >= 0) {
+        triggerImageDecode(images[prevIndex]);
+      }
+    }
+  }
   class Navigator {
     adapter;
     store;
@@ -1043,8 +1331,8 @@
       let targetIndex = currentIndex + direction;
       if (targetIndex < 0) return 0;
       if (isDualViewEnabled && direction !== 0 && currentIndex !== -1) {
-        const currentImg = imgs[currentIndex];
-        const prospective = imgs[targetIndex];
+        const currentImg = imgs.at(currentIndex);
+        const prospective = imgs.at(targetIndex);
         if (currentImg && prospective && prospective.parentElement === currentImg.parentElement && prospective.parentElement?.classList.contains("comic-row-wrapper")) {
           targetIndex += direction;
         }
@@ -1922,6 +2210,177 @@
     margin-top: 2px;
   }
 
+  .comic-helper-favorites-view-switch {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .comic-helper-favorites-view-btn {
+    background: transparent;
+    border: 1px solid ${COLORS.border.light};
+    color: ${COLORS.text.muted};
+    font-size: 11px;
+    cursor: pointer;
+    padding: 3px 10px;
+    border-radius: 12px;
+    transition: background 0.15s, color 0.15s;
+  }
+  .comic-helper-favorites-view-btn:hover {
+    background: ${COLORS.background.tagHover};
+  }
+  .comic-helper-favorites-view-btn.active {
+    border-color: ${COLORS.border.accent};
+    color: ${COLORS.border.accent};
+  }
+  .comic-helper-tag-cloud {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: center;
+    gap: 6px 14px;
+    padding: 16px 8px;
+  }
+  .comic-helper-tag-type-filter {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    flex-basis: 100%;
+    margin-bottom: 8px;
+  }
+  .comic-helper-tag-type-chip {
+    border: none;
+    cursor: pointer;
+  }
+  .comic-helper-tag-type-chip.disabled {
+    opacity: 0.4;
+    text-decoration: line-through;
+  }
+  .comic-helper-tag-type-reset {
+    background: transparent;
+    border: 1px solid ${COLORS.border.light};
+    color: ${COLORS.text.muted};
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, opacity 0.15s;
+  }
+  .comic-helper-tag-type-reset:hover:not(:disabled) {
+    background: ${COLORS.background.tagHover};
+    color: ${COLORS.text.primary};
+  }
+  .comic-helper-tag-type-reset:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .comic-helper-tag-cloud-item {
+    background: transparent;
+    border: none;
+    color: ${COLORS.border.accent};
+    cursor: pointer;
+    padding: 2px 4px;
+    line-height: 1.3;
+    transition: opacity 0.15s;
+  }
+  .comic-helper-tag-cloud .comic-helper-tag-cloud-item:hover {
+    opacity: 1;
+    text-decoration: underline;
+  }
+  .comic-helper-tag-cloud-item--level-1 { font-size: 10px; opacity: 0.55; }
+  .comic-helper-tag-cloud-item--level-2 { font-size: 14px; opacity: 0.7; }
+  .comic-helper-tag-cloud-item--level-3 { font-size: 20px; font-weight: bold; }
+  .comic-helper-tag-cloud-item--level-4 { font-size: 30px; font-weight: bold; }
+  .comic-helper-tag-cloud-item--level-5 { font-size: 44px; font-weight: bold; }
+
+  .comic-helper-tag-graph-limit {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 12px;
+    color: ${COLORS.text.muted};
+  }
+  .comic-helper-tag-graph-limit-slider {
+    width: 140px;
+    accent-color: ${COLORS.border.accent};
+    cursor: pointer;
+  }
+  .comic-helper-tag-graph-limit-value {
+    min-width: 24px;
+    text-align: right;
+    color: ${COLORS.text.primary};
+    font-variant-numeric: tabular-nums;
+  }
+  .comic-helper-tag-graph-canvas {
+    position: relative;
+  }
+  .comic-helper-tag-graph-svg {
+    display: block;
+    width: 100%;
+    height: min(50vh, 500px);
+    border: 1px solid ${COLORS.border.light};
+    border-radius: 8px;
+    cursor: grab;
+    user-select: none;
+  }
+  .comic-helper-tag-graph-svg:active {
+    cursor: grabbing;
+  }
+  .comic-helper-tag-graph-reset {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    background: ${COLORS.background.tag};
+    border: 1px solid ${COLORS.border.light};
+    color: ${COLORS.text.muted};
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 10px;
+    cursor: pointer;
+  }
+  .comic-helper-tag-graph-reset:hover {
+    background: ${COLORS.background.tagHover};
+    color: ${COLORS.text.primary};
+  }
+  .comic-helper-tag-graph-link {
+    stroke: ${COLORS.text.muted};
+    stroke-opacity: 0.35;
+    transition: stroke-opacity 0.15s;
+  }
+  .comic-helper-tag-graph-node {
+    cursor: pointer;
+    outline: none;
+    transition: opacity 0.15s;
+  }
+  .comic-helper-tag-graph-node circle { fill: ${COLORS.border.accent}; }
+  .comic-helper-tag-graph-node text {
+    fill: ${COLORS.text.primary};
+    font-size: 11px;
+  }
+  .comic-helper-tag-graph-node:focus-visible circle {
+    stroke: ${COLORS.text.primary};
+    stroke-width: 2px;
+  }
+  .comic-helper-tag-graph-node--artist circle { fill: #d9809c; }
+  .comic-helper-tag-graph-node--character circle { fill: #6fcf97; }
+  .comic-helper-tag-graph-node--circle circle { fill: #7da7e8; }
+  .comic-helper-tag-graph-node--fanzine circle { fill: #e8a87d; }
+  .comic-helper-tag-graph-node--genre circle { fill: #b0b0b0; }
+  .comic-helper-tag-graph-node--magazine circle { fill: #ad8ee0; }
+  .comic-helper-tag-graph-node--parody circle { fill: #6fd3d3; }
+  .comic-helper-tag-graph-svg.has-highlight .comic-helper-tag-graph-node:not(.is-highlighted) {
+    opacity: 0.2;
+  }
+  .comic-helper-tag-graph-svg.has-highlight .comic-helper-tag-graph-link:not(.is-highlighted) {
+    stroke-opacity: 0.08;
+  }
+  .comic-helper-tag-graph-svg.has-highlight .comic-helper-tag-graph-link.is-highlighted {
+    stroke-opacity: 0.9;
+  }
+
   .comic-helper-favorites-trend-section {
     padding: 8px 0 12px;
     border-bottom: 1px solid ${COLORS.border.light};
@@ -2408,7 +2867,7 @@
   }
   function createElement(tag, options = {}, children = []) {
     const el = document.createElement(tag);
-    const opts = options || {};
+    const opts = options ?? {};
     applyBasicProperties(el, opts);
     applyInputProperties(el, opts);
     if (opts.style) {
@@ -2470,8 +2929,19 @@
         seconds: "sec",
         showAllTags: "Show All",
         showTopTags: "Top Only",
+        favoritesViewList: "List",
+        favoritesViewCloud: "Tag Cloud",
+        favoritesViewGraph: "Graph",
+        tagGraphResetView: "Reset view",
+        tagGraphNodeLimit: "Nodes",
+        tagCloudEmpty: "No tags yet.",
+        tagTypeOther: "other",
+        tagTypeReset: "Reset",
         pinTag: "Pin tag",
         unpinTag: "Unpin tag",
+        redirectSettings: "Redirect Settings",
+        redirectEnabled: "Open the last viewed work when visiting other pages",
+        redirectDesc: "When you open a page other than a work page from outside the site (bookmark, URL, other site), you are taken to the last work you viewed. Does nothing for in-site navigation, reload, or back/forward.",
         syncSettings: "Sync Settings",
         syncEnabled: "Enable Sync",
         syncPat: "GitHub Personal Access Token",
@@ -2564,8 +3034,19 @@
         seconds: "秒",
         showAllTags: "すべて表示",
         showTopTags: "上位のみ",
+        favoritesViewList: "一覧",
+        favoritesViewCloud: "タグクラウド",
+        favoritesViewGraph: "グラフ",
+        tagGraphResetView: "表示を元に戻す",
+        tagGraphNodeLimit: "表示ノード数",
+        tagCloudEmpty: "タグがありません。",
+        tagTypeOther: "その他",
+        tagTypeReset: "リセット",
         pinTag: "タグをピン留め",
         unpinTag: "ピン留めを解除",
+        redirectSettings: "リダイレクト設定",
+        redirectEnabled: "作品ページ以外を開いたとき、最後に閲覧した作品を開く",
+        redirectDesc: "ブックマーク・URL直打ち・他サイトのリンクなど、サイトの外から作品ページ以外を開いたとき、最後に閲覧した作品へ移動します。サイト内の移動、リロード、戻る/進むでは動作しません。",
         syncSettings: "同期設定",
         syncEnabled: "同期を有効にする",
         syncPat: "GitHub Personal Access Token",
@@ -2806,16 +3287,16 @@
       }
     };
   }
-  const SVG_NS = "http://www.w3.org/2000/svg";
+  const SVG_NS$1 = "http://www.w3.org/2000/svg";
   function createSvg(pathD, size = 18) {
-    const svg = document.createElementNS(SVG_NS, "svg");
+    const svg = document.createElementNS(SVG_NS$1, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("width", size.toString());
     svg.setAttribute("height", size.toString());
     svg.setAttribute("fill", "currentColor");
     svg.style.display = "inline-block";
     svg.style.verticalAlign = "middle";
-    const path = document.createElementNS(SVG_NS, "path");
+    const path = document.createElementNS(SVG_NS$1, "path");
     path.setAttribute("d", pathD);
     svg.appendChild(path);
     return svg;
@@ -3134,7 +3615,7 @@
         borderTop: `1px solid ${COLORS.border.default}`,
         paddingTop: "5px"
       },
-      textContent: `${t("ui.version")}: v${"1.6.0"} (${t("ui.stable")})`
+      textContent: `${t("ui.version")}: v${"1.7.0"} (${t("ui.stable")})`
     });
     const contentChildren = [
       closeBtn,
@@ -3390,6 +3871,47 @@
       }
     };
   }
+  function createRedirectSettings({ isRedirectEnabled, onToggle }) {
+    const checkbox = createElement("input", {
+      attributes: { type: "checkbox", id: "comic-helper-redirect-enabled" },
+      events: {
+        change: (e) => {
+          onToggle(e.currentTarget.checked);
+        }
+      }
+    });
+    checkbox.checked = isRedirectEnabled;
+    const label = createElement("label", {
+      attributes: { for: "comic-helper-redirect-enabled" },
+      textContent: t("ui.redirectEnabled"),
+      style: { marginLeft: "6px", cursor: "pointer" }
+    });
+    const row = createElement("div", {
+      style: { display: "flex", alignItems: "center", marginBottom: "8px" }
+    }, [checkbox, label]);
+    const titleEl = createElement("div", {
+      textContent: t("ui.redirectSettings"),
+      style: {
+        fontWeight: "bold",
+        fontSize: "13px",
+        marginTop: "15px",
+        marginBottom: "10px",
+        paddingTop: "10px",
+        borderTop: `1px solid ${COLORS.border.default}`
+      }
+    });
+    const desc = createElement("div", {
+      className: "comic-helper-sync-description",
+      textContent: t("ui.redirectDesc")
+    });
+    const el = createElement("div", {}, [titleEl, row, desc]);
+    return {
+      el,
+      update: (enabled) => {
+        checkbox.checked = enabled;
+      }
+    };
+  }
   function createResultsSection(searchResults, onPageChange, onTagCompletion) {
     const section = createElement("div", {
       className: "comic-helper-search-results-section"
@@ -3634,6 +4156,7 @@
       return href;
     }
   }
+  const TAG_CLOUD_LIMIT = 200;
   function formatViewCount(count) {
     return t("ui.viewCount").replace("{count}", String(count));
   }
@@ -3714,7 +4237,7 @@
       }));
       return grid;
     }
-    favorites.forEach((item) => {
+    [...favorites].reverse().forEach((item) => {
       const gridItem = createGridItem(item, {
         isFavorite: true,
         onToggleFavorite,
@@ -3822,13 +4345,66 @@
     section.appendChild(tagsEl);
     return section;
   }
-  function createFavoritesModal({ favorites, history, pinnedTags, onRemoveFavorite, onRemoveHistory, onToggleFavorite, onTogglePinTag, onClose }) {
+  function createTagTypeChips(types, excludedTypes, onToggleType, onResetTypes) {
+    const row = createElement("div", { className: "comic-helper-tag-type-filter" });
+    types.forEach((type) => {
+      const typeClass = type ? ` comic-helper-tag-chip--${type}` : "";
+      const disabledClass = excludedTypes.has(type) ? " disabled" : "";
+      row.appendChild(createElement("button", {
+        className: `comic-helper-tag-chip comic-helper-tag-type-chip${typeClass}${disabledClass}`,
+        textContent: type ?? t("ui.tagTypeOther"),
+        events: { click: () => onToggleType(type) }
+      }));
+    });
+    const resetBtn = createElement("button", {
+      className: "comic-helper-tag-type-reset",
+      textContent: t("ui.tagTypeReset"),
+      events: { click: () => onResetTypes() }
+    });
+    resetBtn.disabled = excludedTypes.size === 0;
+    row.appendChild(resetBtn);
+    return row;
+  }
+  function createTagCloudSection(favorites, onTagClick, excludedTypes, onToggleType, onResetTypes) {
+    const section = createElement("div", { className: "comic-helper-tag-cloud" });
+    const types = getTagTypes(favorites);
+    if (types.length >= 2) {
+      section.appendChild(createTagTypeChips(types, excludedTypes, onToggleType, onResetTypes));
+    }
+    const trends = calculateTrends(favorites, TAG_CLOUD_LIMIT, [], [], excludedTypes);
+    if (trends.length === 0) {
+      section.appendChild(createElement("div", {
+        className: "comic-helper-search-no-results",
+        textContent: t("ui.tagCloudEmpty")
+      }));
+      return section;
+    }
+    const counts = trends.map(({ count }) => count);
+    const min = Math.min(...counts);
+    const max = Math.max(...counts);
+    const arranged = arrangeTagCloud(trends);
+    arranged.forEach(({ tag, count }) => {
+      const level = calculateTagCloudLevel(count, min, max);
+      section.appendChild(createElement("button", {
+        className: `comic-helper-tag-cloud-item comic-helper-tag-cloud-item--level-${level}`,
+        textContent: tag.text,
+        title: `${tag.text} (${count})`,
+        events: { click: () => onTagClick(tag.text) }
+      }));
+    });
+    return section;
+  }
+  function createFavoritesModal({ favorites, history, pinnedTags, onRemoveFavorite, onRemoveHistory, onToggleFavorite, onTogglePinTag, onClose, createTagGraph, graphNodeLimit, onChangeGraphNodeLimit }) {
     let sortMode = "lastViewedAt";
     let currentFavorites = favorites;
     let currentHistory = history;
     let currentPinnedTags = pinnedTags;
     let selectedTagTexts = /* @__PURE__ */ new Set();
     let showAllTags = false;
+    let excludedTypes = /* @__PURE__ */ new Set();
+    let favoritesView = "list";
+    let graphExcludedTypes = /* @__PURE__ */ new Set();
+    let currentGraphNodeLimit = normalizeTagGraphNodeLimit(graphNodeLimit);
     const closeBtn = createElement("button", {
       className: "comic-helper-modal-close",
       textContent: "×",
@@ -3866,21 +4442,123 @@
     function handleToggleShowAll() {
       showAllTags = !showAllTags;
       const newTrendSection = createTrendSection(currentFavorites, selectedTagTexts, currentPinnedTags, handleTrendTagClick, onTogglePinTag, showAllTags, handleToggleShowAll);
-      favPanel.replaceChild(newTrendSection, trendSection);
+      listView.replaceChild(newTrendSection, trendSection);
       trendSection = newTrendSection;
     }
+    function rerenderCloudView() {
+      const newCloud = createTagCloudSection(currentFavorites, handleCloudTagClick, excludedTypes, handleToggleType, handleResetTypes);
+      cloudView.replaceWith(newCloud);
+      cloudView = newCloud;
+      cloudView.style.display = favoritesView === "cloud" ? "" : "none";
+    }
+    function handleToggleType(type) {
+      excludedTypes = toggleTagTypeFilter(excludedTypes, getTagTypes(currentFavorites), type);
+      rerenderCloudView();
+    }
+    function handleResetTypes() {
+      excludedTypes = /* @__PURE__ */ new Set();
+      rerenderCloudView();
+    }
+    function handleCloudTagClick(tagText) {
+      selectedTagTexts.add(tagText);
+      setFavoritesView("list");
+    }
+    function handleToggleGraphType(type) {
+      graphExcludedTypes = toggleTagTypeFilter(graphExcludedTypes, getTagTypes(currentFavorites), type);
+      rerenderGraphView();
+    }
+    function handleResetGraphTypes() {
+      graphExcludedTypes = /* @__PURE__ */ new Set();
+      rerenderGraphView();
+    }
+    function rerenderGraphView() {
+      const types = getTagTypes(currentFavorites);
+      const hasChips = types.length >= 2;
+      graphExcludedTypes = new Set(types.filter((type) => graphExcludedTypes.has(type)));
+      if (!hasChips || graphExcludedTypes.size === types.length) graphExcludedTypes = /* @__PURE__ */ new Set();
+      graphTypeFilter.replaceChildren(...hasChips ? [createTagTypeChips(types, graphExcludedTypes, handleToggleGraphType, handleResetGraphTypes)] : []);
+      tagGraph.update(currentFavorites, graphExcludedTypes, currentGraphNodeLimit);
+    }
+    function setFavoritesView(view) {
+      favoritesView = view;
+      listViewBtn.classList.toggle("active", view === "list");
+      cloudViewBtn.classList.toggle("active", view === "cloud");
+      listView.style.display = view === "list" ? "" : "none";
+      cloudView.style.display = view === "cloud" ? "" : "none";
+      graphViewBtn.classList.toggle("active", view === "graph");
+      graphView.style.display = view === "graph" ? "" : "none";
+      rerenderFavoritesPanel();
+      tagGraph.setActive(view === "graph");
+    }
     function rerenderFavoritesPanel() {
+      rerenderCloudView();
+      rerenderGraphView();
       const newTrendSection = createTrendSection(currentFavorites, selectedTagTexts, currentPinnedTags, handleTrendTagClick, onTogglePinTag, showAllTags, handleToggleShowAll);
-      favPanel.replaceChild(newTrendSection, trendSection);
+      listView.replaceChild(newTrendSection, trendSection);
       trendSection = newTrendSection;
       const filtered = filterWorksByTags(currentFavorites, selectedTagTexts);
       const newFavGrid = createFavoritesGrid(filtered, onRemoveFavorite, onToggleFavorite);
-      favPanel.replaceChild(newFavGrid, favGrid);
+      listView.replaceChild(newFavGrid, favGrid);
       favGrid = newFavGrid;
     }
     let trendSection = createTrendSection(currentFavorites, selectedTagTexts, currentPinnedTags, handleTrendTagClick, onTogglePinTag, showAllTags, handleToggleShowAll);
     let favGrid = createFavoritesGrid(filterWorksByTags(currentFavorites, selectedTagTexts), onRemoveFavorite, onToggleFavorite);
-    const favPanel = createElement("div", { className: "comic-helper-favorites-panel" }, [trendSection, favGrid]);
+    const listView = createElement("div", { className: "comic-helper-favorites-list-view" }, [trendSection, favGrid]);
+    let cloudView = createTagCloudSection(currentFavorites, handleCloudTagClick, excludedTypes, handleToggleType, handleResetTypes);
+    cloudView.style.display = "none";
+    const listViewBtn = createElement("button", {
+      className: "comic-helper-favorites-view-btn active",
+      textContent: t("ui.favoritesViewList"),
+      events: { click: () => setFavoritesView("list") }
+    });
+    const cloudViewBtn = createElement("button", {
+      className: "comic-helper-favorites-view-btn",
+      textContent: t("ui.favoritesViewCloud"),
+      events: { click: () => setFavoritesView("cloud") }
+    });
+    const graphViewBtn = createElement("button", {
+      className: "comic-helper-favorites-view-btn",
+      textContent: t("ui.favoritesViewGraph"),
+      events: { click: () => setFavoritesView("graph") }
+    });
+    const tagGraph = createTagGraph({ onSelectTag: handleCloudTagClick });
+    const graphTypeFilter = createElement("div");
+    const graphLimitValue = createElement("span", {
+      className: "comic-helper-tag-graph-limit-value",
+      textContent: String(currentGraphNodeLimit)
+    });
+    const graphLimitSlider = createElement("input", {
+      className: "comic-helper-tag-graph-limit-slider",
+      attributes: {
+        type: "range",
+        min: String(TAG_GRAPH_NODE_LIMIT_MIN),
+        max: String(TAG_GRAPH_NODE_LIMIT_MAX),
+        step: String(TAG_GRAPH_NODE_LIMIT_STEP),
+        value: String(currentGraphNodeLimit),
+        "aria-label": t("ui.tagGraphNodeLimit")
+      }
+    });
+    graphLimitSlider.value = String(currentGraphNodeLimit);
+    graphLimitSlider.addEventListener("input", () => {
+      currentGraphNodeLimit = normalizeTagGraphNodeLimit(Number(graphLimitSlider.value));
+      graphLimitValue.textContent = String(currentGraphNodeLimit);
+      rerenderGraphView();
+    });
+    graphLimitSlider.addEventListener("change", () => {
+      currentGraphNodeLimit = normalizeTagGraphNodeLimit(Number(graphLimitSlider.value));
+      graphLimitValue.textContent = String(currentGraphNodeLimit);
+      onChangeGraphNodeLimit?.(currentGraphNodeLimit);
+    });
+    const graphLimitControl = createElement("div", { className: "comic-helper-tag-graph-limit" }, [
+      createElement("span", { className: "comic-helper-tag-graph-limit-label", textContent: t("ui.tagGraphNodeLimit") }),
+      graphLimitSlider,
+      graphLimitValue
+    ]);
+    const graphView = createElement("div", { className: "comic-helper-tag-graph-view" }, [graphTypeFilter, graphLimitControl, tagGraph.el]);
+    graphView.style.display = "none";
+    rerenderGraphView();
+    const viewSwitch = createElement("div", { className: "comic-helper-favorites-view-switch" }, [listViewBtn, cloudViewBtn, graphViewBtn]);
+    const favPanel = createElement("div", { className: "comic-helper-favorites-panel" }, [viewSwitch, listView, cloudView, graphView]);
     let sortMenu = createSortMenu(sortMode, handleSort);
     let histGrid = createHistoryGrid(currentHistory, currentFavorites, sortMode, onRemoveHistory, onToggleFavorite);
     const histPanel = createElement("div", { className: "comic-helper-history-panel" }, [sortMenu, histGrid]);
@@ -3893,6 +4571,7 @@
       histTab.classList.toggle("active", tab === "history");
       favPanel.style.display = tab === "favorites" ? "" : "none";
       histPanel.style.display = tab === "history" ? "" : "none";
+      tagGraph.setActive(tab === "favorites" && favoritesView === "graph");
     }
     function handleSort(mode) {
       sortMode = mode;
@@ -3910,18 +4589,25 @@
       }
     }, [closeBtn, titleEl, tabs, container]);
     content.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+    let pressedInside = false;
     const overlay = createElement("div", {
       className: "comic-helper-modal-overlay",
       events: {
-        click: onClose
+        click: () => {
+          if (!pressedInside) onClose();
+        }
       }
     }, [content]);
+    overlay.addEventListener("pointerdown", (e) => {
+      pressedInside = e.target !== overlay;
+    }, true);
     overlay.addEventListener("wheel", (e) => {
       e.preventDefault();
       e.stopPropagation();
     }, { passive: false });
     return {
       el: overlay,
+      destroy: () => tagGraph.destroy(),
       updateFavorites: (newFavorites) => {
         currentFavorites = newFavorites;
         selectedTagTexts = /* @__PURE__ */ new Set();
@@ -3941,8 +4627,273 @@
       updatePinnedTags: (newPinnedTags) => {
         currentPinnedTags = newPinnedTags;
         const newTrendSection = createTrendSection(currentFavorites, selectedTagTexts, currentPinnedTags, handleTrendTagClick, onTogglePinTag, showAllTags, handleToggleShowAll);
-        favPanel.replaceChild(newTrendSection, trendSection);
+        listView.replaceChild(newTrendSection, trendSection);
         trendSection = newTrendSection;
+      }
+    };
+  }
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const VIEW_BOX = { width: 800, height: 500 };
+  const DRAG_THRESHOLD = 4;
+  const DRAG_ALPHA = 0.3;
+  const UPDATE_ALPHA = 0.6;
+  const ZOOM_SENSITIVITY = 15e-4;
+  const FIT_EASING = 0.1;
+  const WHEEL_LINE_HEIGHT = 16;
+  function createSvgElement(tag, attributes = {}) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value);
+    return el;
+  }
+  function createNodeElement(tag, count, radius) {
+    const description = `${tag.text} (${count})`;
+    const node = createSvgElement("g", {
+      class: `comic-helper-tag-graph-node${tag.type ? ` comic-helper-tag-graph-node--${tag.type}` : ""}`,
+      tabindex: "0",
+      role: "button",
+      "aria-label": description
+    });
+    const title = createSvgElement("title");
+    title.textContent = description;
+    const label = createSvgElement("text", { y: String(radius + 12), "text-anchor": "middle" });
+    label.textContent = tag.text;
+    node.append(title, createSvgElement("circle", { r: String(radius) }), label);
+    return node;
+  }
+  function createTagGraphView({ onSelectTag }) {
+    let graph = { nodes: [], links: [] };
+    let signature = "";
+    let bodies = [];
+    let alpha = 0;
+    let view = { x: 0, y: 0, scale: 1 };
+    let fit = 1;
+    let active = false;
+    let frame = null;
+    let drag = null;
+    let dragged = false;
+    const nodeEls = /* @__PURE__ */ new Map();
+    let linkEls = [];
+    const viewport = createSvgElement("g");
+    const linkLayer = createSvgElement("g");
+    const nodeLayer = createSvgElement("g");
+    viewport.append(linkLayer, nodeLayer);
+    const svg = createSvgElement("svg", {
+      class: "comic-helper-tag-graph-svg",
+      viewBox: `${-VIEW_BOX.width / 2} ${-VIEW_BOX.height / 2} ${VIEW_BOX.width} ${VIEW_BOX.height}`
+    });
+    svg.appendChild(viewport);
+    const resetBtn = createElement("button", {
+      className: "comic-helper-tag-graph-reset",
+      textContent: t("ui.tagGraphResetView"),
+      events: { click: () => applyView({ x: 0, y: 0, scale: 1 }) }
+    });
+    const canvas = createElement("div", { className: "comic-helper-tag-graph-canvas" });
+    canvas.append(svg, resetBtn);
+    const emptyEl = createElement("div", {
+      className: "comic-helper-search-no-results",
+      textContent: t("ui.tagCloudEmpty")
+    });
+    const el = createElement("div", { className: "comic-helper-tag-graph" }, [emptyEl, canvas]);
+    function applyView(next) {
+      view = next;
+      viewport.setAttribute("transform", `translate(${view.x} ${view.y}) scale(${view.scale * fit})`);
+    }
+    function toPoint(client) {
+      return toViewBoxPoint(client, svg.getBoundingClientRect(), VIEW_BOX);
+    }
+    function renderPositions() {
+      const byId = new Map(bodies.map((body) => [body.id, body]));
+      for (const body of bodies) {
+        nodeEls.get(body.id).setAttribute("transform", `translate(${body.x} ${body.y})`);
+      }
+      for (const { el: line, source, target } of linkEls) {
+        const a = byId.get(source);
+        const b = byId.get(target);
+        line.setAttribute("x1", String(a.x));
+        line.setAttribute("y1", String(a.y));
+        line.setAttribute("x2", String(b.x));
+        line.setAttribute("y2", String(b.y));
+      }
+    }
+    function stopAnimation() {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+    }
+    function startAnimation() {
+      if (!active || frame !== null || bodies.length === 0 || alpha < GRAPH_ALPHA_MIN) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const next = stepTagGraph(bodies, graph.links, alpha);
+        bodies = next.bodies;
+        alpha = drag?.id ? Math.max(next.alpha, DRAG_ALPHA) : next.alpha;
+        if (!drag?.id) {
+          const visible = getVisibleViewBox(svg.getBoundingClientRect(), VIEW_BOX);
+          fit += (fitGraphScale(bodies, visible) - fit) * FIT_EASING;
+          applyView(view);
+        }
+        renderPositions();
+        startAnimation();
+      });
+    }
+    function highlight(id) {
+      const related = new Set(id === null ? [] : [id]);
+      for (const { el: line, source, target } of linkEls) {
+        const connected = source === id || target === id;
+        line.classList.toggle("is-highlighted", connected);
+        if (connected) related.add(source).add(target);
+      }
+      for (const [nodeId, node] of nodeEls) {
+        node.classList.toggle("is-highlighted", related.has(nodeId));
+      }
+      svg.classList.toggle("has-highlight", id !== null);
+    }
+    function moveNode(id, client) {
+      const point = toPoint(client);
+      const x = (point.x - view.x) / (view.scale * fit);
+      const y = (point.y - view.y) / (view.scale * fit);
+      bodies = bodies.map((body) => body.id === id ? { ...body, x, y, fixed: true } : body);
+      alpha = Math.max(alpha, DRAG_ALPHA);
+      renderPositions();
+      startAnimation();
+    }
+    function pan(from, to) {
+      const a = toPoint(from);
+      const b = toPoint(to);
+      applyView({ ...view, x: view.x + b.x - a.x, y: view.y + b.y - a.y });
+    }
+    function handlePointerMove(e) {
+      const current = drag;
+      const client = { x: e.clientX, y: e.clientY };
+      if (!dragged && Math.hypot(client.x - current.start.x, client.y - current.start.y) < DRAG_THRESHOLD) return;
+      dragged = true;
+      if (current.id === null) {
+        pan(current.last, client);
+      } else {
+        moveNode(current.id, client);
+      }
+      current.last = client;
+    }
+    function endDrag() {
+      if (!drag) return;
+      drag = null;
+      bodies = bodies.map((body) => ({ ...body, fixed: false }));
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", releaseDrag);
+      window.removeEventListener("pointercancel", releaseDrag);
+      window.removeEventListener("blur", releaseDrag);
+    }
+    function releaseDrag() {
+      const id = drag?.id;
+      endDrag();
+      if (id && !nodeEls.get(id)?.matches(":hover")) highlight(null);
+    }
+    function startDrag(e, id) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      endDrag();
+      const client = { x: e.clientX, y: e.clientY };
+      drag = { id, start: client, last: client };
+      dragged = false;
+      bodies = bodies.map((body) => body.id === id ? { ...body, fixed: true } : body);
+      window.addEventListener("pointermove", handlePointerMove);
+      window.addEventListener("pointerup", releaseDrag);
+      window.addEventListener("pointercancel", releaseDrag);
+      window.addEventListener("blur", releaseDrag);
+    }
+    svg.addEventListener("pointerdown", (e) => startDrag(e, null));
+    svg.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const delta = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? e.deltaY * WHEEL_LINE_HEIGHT : e.deltaY;
+      const point = toPoint({ x: e.clientX, y: e.clientY });
+      applyView(zoomGraphView(view, point, Math.exp(-delta * ZOOM_SENSITIVITY)));
+    }, { passive: false });
+    function bindNodeEvents(node, id) {
+      node.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        startDrag(e, id);
+      });
+      node.addEventListener("click", () => {
+        if (!dragged) onSelectTag(id);
+      });
+      node.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        e.stopPropagation();
+        onSelectTag(id);
+      });
+      const enter = () => highlight(id);
+      const leave = () => {
+        if (!drag) highlight(null);
+      };
+      node.addEventListener("pointerenter", enter);
+      node.addEventListener("focus", enter);
+      node.addEventListener("pointerleave", leave);
+      node.addEventListener("blur", leave);
+    }
+    function rebuild() {
+      endDrag();
+      stopAnimation();
+      const previous = new Map(bodies.map((body) => [body.id, body]));
+      const counts = graph.nodes.map(({ count }) => count);
+      const min = Math.min(...counts);
+      const max = Math.max(...counts);
+      nodeEls.clear();
+      nodeLayer.replaceChildren();
+      bodies = graph.nodes.map(({ tag, count }, index) => {
+        const radius = 4 + calculateTagCloudLevel(count, min, max) * 3;
+        const node = createNodeElement(tag, count, radius);
+        bindNodeEvents(node, tag.text);
+        nodeEls.set(tag.text, node);
+        nodeLayer.appendChild(node);
+        const kept = previous.get(tag.text);
+        return kept ? { ...kept, radius } : placeGraphBody(tag.text, index, radius, previous, graph.links);
+      });
+      linkEls = graph.links.map(({ source, target, strength }) => ({
+        el: createSvgElement("line", {
+          class: "comic-helper-tag-graph-link",
+          "stroke-width": String(1 + strength * 3)
+        }),
+        source,
+        target
+      }));
+      linkLayer.replaceChildren(...linkEls.map((link) => link.el));
+      highlight(null);
+      alpha = previous.size > 0 ? UPDATE_ALPHA : 1;
+      emptyEl.style.display = bodies.length > 0 ? "none" : "";
+      canvas.style.display = bodies.length > 0 ? "" : "none";
+      renderPositions();
+      startAnimation();
+    }
+    applyView(view);
+    rebuild();
+    return {
+      el,
+      update: (favorites, excludedTypes, limit = TAG_GRAPH_NODE_LIMIT) => {
+        const next = buildTagGraph(favorites, excludedTypes, limit);
+        const nextSignature = JSON.stringify([
+          next.nodes.map(({ tag, count }) => [tag.text, tag.type, count]),
+          next.links
+        ]);
+        if (nextSignature === signature) return;
+        signature = nextSignature;
+        graph = next;
+        rebuild();
+      },
+      setActive: (value) => {
+        active = value;
+        if (active) {
+          startAnimation();
+        } else {
+          endDrag();
+          stopAnimation();
+          highlight(null);
+        }
+      },
+      destroy: () => {
+        active = false;
+        endDrag();
+        stopAnimation();
       }
     };
   }
@@ -4128,6 +5079,7 @@
     modalComp = null;
     helpModalComp = null;
     syncSettingsComp = null;
+    redirectSettingsComp = null;
     searchModalComp = null;
     favoritesModalComp = null;
     syncManager;
@@ -4300,18 +5252,27 @@
             },
             lastError: state.syncLastError
           });
+          this.redirectSettingsComp = createRedirectSettings({
+            isRedirectEnabled: state.isRedirectEnabled,
+            onToggle: (enabled) => this.store.setState({ isRedirectEnabled: enabled })
+          });
+          const extraContent = document.createElement("div");
+          extraContent.appendChild(this.redirectSettingsComp.el);
+          extraContent.appendChild(this.syncSettingsComp.el);
           this.helpModalComp = createHelpModal({
             onClose: () => this.store.setState({ isHelpModalOpen: false }),
-            extraContent: this.syncSettingsComp.el
+            extraContent
           });
           document.body.appendChild(this.helpModalComp.el);
         } else {
           this.syncSettingsComp?.update(state.syncConfig, state.syncLastError);
+          this.redirectSettingsComp?.update(state.isRedirectEnabled);
         }
       } else if (this.helpModalComp) {
         this.helpModalComp.el.remove();
         this.helpModalComp = null;
         this.syncSettingsComp = null;
+        this.redirectSettingsComp = null;
       }
       this._updateSearchModal(state);
       this._updateFavoritesModal(state);
@@ -4348,8 +5309,8 @@
               this.store.setState({ favorites: newFavorites });
             },
             onRemoveHistory: (href) => {
-              const normalizedHref = normalizeUrl(href);
-              const newHistory = this.store.getState().luckyHistory.filter((e) => normalizeUrl(e.href) !== normalizedHref);
+              const normalizedHref = normalizeUrl(href, window.location.origin);
+              const newHistory = this.store.getState().luckyHistory.filter((e) => normalizeUrl(e.href, window.location.origin) !== normalizedHref);
               this.store.setState({ luckyHistory: newHistory });
             },
             onToggleFavorite: (work) => {
@@ -4358,7 +5319,12 @@
             onTogglePinTag: (tagText) => {
               this.store.togglePinnedTag(tagText);
             },
-            onClose: () => this.store.setState({ isFavoritesModalOpen: false })
+            onClose: () => this.store.setState({ isFavoritesModalOpen: false }),
+            createTagGraph: createTagGraphView,
+            graphNodeLimit: this.store.getTagGraphNodeLimit(),
+            onChangeGraphNodeLimit: (limit) => {
+              this.store.setTagGraphNodeLimit(limit);
+            }
           });
           document.body.appendChild(this.favoritesModalComp.el);
         } else {
@@ -4367,6 +5333,7 @@
           this.favoritesModalComp.updatePinnedTags(state.pinnedTags);
         }
       } else if (this.favoritesModalComp) {
+        this.favoritesModalComp.destroy();
         this.favoritesModalComp.el.remove();
         this.favoritesModalComp = null;
       }
@@ -4431,10 +5398,10 @@
     };
     _toggleFavoriteWork = (work) => {
       const state = this.store.getState();
-      const normalizedHref = normalizeUrl(work.href);
-      const isFavorite = state.favorites.some((f) => normalizeUrl(f.href) === normalizedHref);
+      const normalizedHref = normalizeUrl(work.href, window.location.origin);
+      const isFavorite = state.favorites.some((f) => normalizeUrl(f.href, window.location.origin) === normalizedHref);
       if (isFavorite) {
-        const newFavorites = state.favorites.filter((f) => normalizeUrl(f.href) !== normalizedHref);
+        const newFavorites = state.favorites.filter((f) => normalizeUrl(f.href, window.location.origin) !== normalizedHref);
         this.store.setState({ favorites: newFavorites });
       } else {
         this.store.setState({ favorites: [...state.favorites, work] });
@@ -4571,7 +5538,10 @@
     };
     isInputField = (target) => {
       if (!(target instanceof HTMLElement)) return false;
-      return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || !!target.isContentEditable;
+      return (
+        // A slider takes no text, so shortcuts such as Escape must keep working while it has focus
+        target instanceof HTMLInputElement && target.type !== "range" || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || !!target.isContentEditable
+      );
     };
     _isAnyModalOpen = () => {
       const { isMetadataModalOpen, isHelpModalOpen, isSearchModalOpen, isFavoritesModalOpen } = this.store.getState();
@@ -5025,6 +5995,32 @@
       }
     }
   }
+  class RedirectManager {
+    store;
+    adapter;
+    constructor(store, adapter) {
+      this.store = store;
+      this.adapter = adapter;
+    }
+    /**
+     * @returns リダイレクトを実行した場合 true
+     */
+    run = () => {
+      const state = this.store.getState();
+      const navigation = performance.getEntriesByType("navigation")[0];
+      const target = resolveRedirectTarget({
+        enabled: state.isRedirectEnabled,
+        currentUrl: window.location.href,
+        referrer: document.referrer,
+        navigationType: navigation?.type ?? "",
+        history: state.luckyHistory,
+        isWorkUrl: (url) => this.adapter.isWorkPage(url)
+      });
+      if (target === null) return false;
+      window.location.replace(target);
+      return true;
+    };
+  }
   class App {
     store;
     adapter;
@@ -5035,12 +6031,11 @@
     resumeManager;
     popUnderBlocker;
     syncManager;
-    constructor() {
+    constructor(adapter) {
       this.store = new Store();
       this.syncManager = new SyncManager(this.store);
       this._initSync();
-      const adapters = [DefaultAdapter];
-      this.adapter = adapters.find((a) => a.match(window.location.href)) || DefaultAdapter;
+      this.adapter = adapter;
       this.navigator = new Navigator(this.adapter, this.store);
       this.discoveryManager = new DiscoveryManager(this.adapter, this.store);
       this.uiManager = new UIManager(this.adapter, this.store, this.navigator, this.discoveryManager, this.syncManager);
@@ -5096,10 +6091,22 @@
       });
     };
   }
-  const app = new App();
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", app.init);
-  } else {
-    app.init();
+  function selectAdapter() {
+    const adapters = [DefaultAdapter];
+    return adapters.find((a) => a.match(window.location.href)) || DefaultAdapter;
   }
+  function bootstrap() {
+    const adapter = selectAdapter();
+    if (!adapter.isWorkPage(window.location.href)) {
+      new RedirectManager(new Store(), adapter).run();
+      return;
+    }
+    const app = new App(adapter);
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", app.init);
+    } else {
+      app.init();
+    }
+  }
+  bootstrap();
 })();
